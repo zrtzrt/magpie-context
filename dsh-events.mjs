@@ -2485,6 +2485,26 @@ export function estimateStepsBytes(steps) {
   return bytes;
 }
 
+/**
+ * commands[] 体积估算。
+ *
+ * 早期版本只按每条 96 字节的骨架计, 把 `cmd` 正文整个漏掉: 一个 9358 条命令的会话
+ * 实际 7.43MB, 估算却只有 0.9MB。估算低于 probeBytes 时会直接跳过真测量 —— 于是
+ * 分片守卫对「命令很多/命令很长」的会话完全失效, 写出去的详情分片 13.8MB,
+ * 超过 WebKit 的 12MB 承受上限。正文必须计入, 否则估算越便宜越危险。
+ */
+export function estimateCommandsBytes(commands) {
+  if (!Array.isArray(commands)) return 0;
+  let bytes = 0;
+  for (const command of commands) {
+    bytes += 96; // {cmd,status,ms,background,time,turn,step,...} 骨架
+    if (!command || typeof command !== "object") continue;
+    bytes += strLen(command.cmd) + strLen(command.label) + strLen(command.program);
+    bytes += strLen(command.jobId) + strLen(command.tool);
+  }
+  return bytes;
+}
+
 /** turns[].messages[] 正文体积估算 (只数文本字段, 不 stringify) */
 export function estimateTurnsBytes(turns) {
   if (!Array.isArray(turns)) return 0;
@@ -2536,7 +2556,7 @@ export function applyPayloadBudget(result, keepSteps = DSH_BROWSER_LIMITS.keepSt
   const estimate = estimateCategoriesBytes(steps, pool)
     + estimateStepsBytes(steps)
     + estimateTurnsBytes(result.turns)
-    + (Array.isArray(result.commands) ? result.commands.length : 0) * 96
+    + estimateCommandsBytes(result.commands)
     + (Array.isArray(result.fileOps) ? result.fileOps.length : 0) * 96
     + (Array.isArray(result.events) ? result.events.length : 0) * 96;
   if (estimate <= DSH_PAYLOAD_LIMITS.probeBytes) {
@@ -2613,8 +2633,64 @@ export function applyPayloadBudget(result, keepSteps = DSH_BROWSER_LIMITS.keepSt
     }
   }
 
+  // 最后一档: 命令原文截断。
+  //
+  // 上面几档都腾不出空间时, 体积主因通常就是 commands —— 一个 9358 条命令的会话里
+  // cmd 正文 4.8MB, 占分片 40%。但删条数/顺序/语义字段等于篡改统计 (run_code 会被
+  // 当成 shell、嵌套调用算到顶层), 所以这里只动**展示用的原文**: 保留前 N 个字符,
+  // 记下原长度 cmdChars 并置 cmdTruncated=1, 条数与全部语义字段一个不动。
+  // 页面因此能明确显示「已截断, 原文 M 字符」, 而不是静默丢失。
+  if (bytes > DSH_PAYLOAD_LIMITS.shardBytes) {
+    const commands = Array.isArray(result.commands) ? result.commands : [];
+    for (const keep of [600, 300, 160, 80]) {
+      let truncated = 0;
+      for (const command of commands) {
+        if (!command || typeof command !== "object") continue;
+        const text = command.cmd;
+        if (typeof text !== "string" || text.length <= keep) continue;
+        if (command.cmdTruncated !== 1) command.cmdChars = text.length;
+        command.cmd = text.slice(0, keep);
+        command.cmdTruncated = 1;
+        truncated += 1;
+      }
+      if (truncated === 0) continue;
+      report.commandsTruncated = (report.commandsTruncated || 0) + truncated;
+      report.commandKeepChars = keep;
+      report.trimRounds += 1;
+      report.trimmed = true;
+      bytes = measureJsonBytes(result);
+      if (bytes <= DSH_PAYLOAD_LIMITS.budgetBytes) break;
+    }
+  }
+
+  // 真的还超: 连条目明细一起清 (保留分类骨架与 count/tokens), 并把文本池压空。
+  // 走到这一步说明会话大到连截断命令原文都不够, 界面会显示「未保留独立条目明细」。
+  if (bytes > DSH_PAYLOAD_LIMITS.shardBytes && steps.length > 0) {
+    let cleared = 0;
+    for (const step of steps) {
+      const cats = step && step.browserCategories;
+      if (!Array.isArray(cats)) continue;
+      for (const cat of cats) {
+        if (Array.isArray(cat.items) && cat.items.length > 0) {
+          cat.items = [];
+          cat.itemsTrimmed = true;
+          cleared += 1;
+        }
+      }
+    }
+    result.textPool = [];
+    if (cleared > 0) {
+      report.trimRounds += 1;
+      report.trimmed = true;
+      report.itemsClearedForSize = cleared;
+      bytes = measureJsonBytes(result);
+    }
+  }
+
   report.bytes = bytes;
   report.trimmed = report.trimRounds > 0;
+  // 硬保证: 走到这里仍超上限, 调用方必须知道 (daemon 会把它记进 sessionMeta)
+  report.overHardLimit = bytes > DSH_PAYLOAD_LIMITS.shardBytes;
   return report;
 }
 
@@ -3107,6 +3183,13 @@ function buildResult(folder) {
   sessionMeta.browserCategoriesTrimmedSteps = Math.max(browserBudget.trimmedSteps, payloadBudget.trimmedSteps);
   sessionMeta.browserCategoriesKeepSteps = payloadBudget.keepStepsUsed;
   sessionMeta.payloadBudget = payloadBudget;
+  // 命令原文被截断时, 页面必须能说出来 (否则「这条命令为什么短了」无从解释)。
+  // 条数、顺序与全部语义字段 (status/ms/background/codeMode/nested/turn/step) 不变,
+  // 只有展示用的原文变短, 原长度记在每条自己的 cmdChars 上。
+  if (payloadBudget.commandsTruncated > 0) {
+    sessionMeta.commandsTruncated = payloadBudget.commandsTruncated;
+    sessionMeta.commandsKeepChars = payloadBudget.commandKeepChars;
+  }
   sessionMeta.textPoolSize = textPool.length;
   sessionMeta.textPoolBytes = textPool.reduce((n, s) => n + strLen(s), 0);
   return result;

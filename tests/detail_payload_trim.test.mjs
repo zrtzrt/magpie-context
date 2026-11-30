@@ -12,9 +12,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDaemon } from "./helpers/daemon_harness.mjs";
+import { buildSessionFingerprint } from "../daemon.mjs";
+import { DSH_PAYLOAD_LIMITS } from "../dsh-events.mjs";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -151,5 +154,111 @@ describe("详情分片裁剪 (trimDetailPayloadInPlace)", () => {
     assert.ok(trims.some((t) => t.indexOf("turns.messages.") === 0), "应先裁 turns 重字段");
     const keep = big.dshContext.sessionMeta.browserCategoriesKeepSteps;
     assert.ok(Number.isFinite(keep) && keep > 0 && keep <= 120);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 追加: 硬上限的最终兜底与 parse-cache 复用守卫
+//
+// 真实事故: session-6b287751 的详情分片写到 13.88MB。两个成因:
+//   1. dsh-events 体积估算漏算 commands 正文 → 守卫被跳过;
+//   2. daemon 的 parse-cache 只看会话文件指纹 → 裁剪策略修复后旧分片被原样复用。
+// 这里用合成对象固定住 daemon 侧行为, 不依赖本机真实会话。
+// ---------------------------------------------------------------------------
+
+function makeTurnHeavySession(turnCount = 80, messagesPerTurn = 400, snippetChars = 260) {
+  const turns = [];
+  for (let t = 0; t < turnCount; t += 1) {
+    const messages = [];
+    for (let m = 0; m < messagesPerTurn; m += 1) {
+      messages.push({
+        idx: m,
+        role: m % 3 === 0 ? "user" : m % 3 === 1 ? "assistant" : "tool",
+        cat: "user",
+        tokens: 10,
+        chars: snippetChars,
+        snippet: "S" + t + "-" + m + "-" + "x".repeat(snippetChars),
+        fullText: "",
+        toolCallId: "call-" + t + "-" + m,
+        toolCalls: [{ name: "bash", ok: true }],
+        exitCode: 0
+      });
+    }
+    turns.push({ turnIdx: t + 1, time: "10:00", totalTokens: 100, messages });
+  }
+  return {
+    id: "sess-turn-heavy",
+    turns,
+    fileOps: [],
+    dshContext: { steps: [], commands: [], fileOps: [], textPool: [], turns: [], sessionMeta: {} }
+  };
+}
+
+describe("详情分片硬上限 (12MB): 轮次消息压缩", () => {
+  it("轮次消息过多的会话会被压缩到 12MB 以内, 最近 20 轮保持完整", async () => {
+    const daemon = await loadDaemon();
+    const session = makeTurnHeavySession();
+    assert.ok(bytesOf(session) > LIMIT, "夹具必须超过上限: " + (bytesOf(session) / 1048576).toFixed(2) + "MB");
+
+    daemon.trimDetailPayloadInPlace(session);
+    const bytes = bytesOf(session);
+    assert.ok(bytes <= LIMIT, "裁剪后必须 ≤ 12MB, 实际 " + (bytes / 1048576).toFixed(2) + "MB");
+
+    const total = session.turns.length;
+    const keep = 20;
+    for (let i = total - keep; i < total; i += 1) {
+      assert.equal(session.turns[i].messages.length, 400, "最近 20 轮的消息不得被删");
+      assert.equal(session.turns[i].messagesCompact, undefined, "最近 20 轮不得被标记压缩");
+    }
+    let marked = 0;
+    for (let i = 0; i < total - keep; i += 1) {
+      const turn = session.turns[i];
+      if (turn.messagesCompact === 1 || turn.messagesTrimmed === true) marked += 1;
+    }
+    assert.equal(marked, total - keep, "每一轮旧轮次都要有压缩/丢弃标记: " + marked + "/" + (total - keep));
+  });
+
+  it("命令原文截断标记不得被 commands 瘦身删掉", async () => {
+    const daemon = await loadDaemon();
+    const session = makeTurnHeavySession(40, 80, 40);
+    session.dshContext.commands = Array.from({ length: 500 }, (_, index) => ({
+      cmd: "echo " + "c".repeat(300),
+      cmdChars: 4005,
+      cmdTruncated: 1,
+      program: "echo",
+      status: "completed",
+      ms: 5,
+      turn: 1,
+      step: 1
+    }));
+    // 用长文本把对象顶过上限, 逼 commands 瘦身档执行
+    session.turns[0].messages[0].snippet = "Z".repeat(LIMIT);
+    daemon.trimDetailPayloadInPlace(session);
+    const kept = session.dshContext.commands.filter(
+      (command) => command.cmdTruncated === 1 && command.cmdChars === 4005
+    );
+    assert.ok(kept.length > 0, "cmdTruncated/cmdChars 必须保留, 否则页面无从说明原文长度");
+  });
+});
+
+describe("parse-cache 指纹包含裁剪策略", () => {
+  it("分片预算变化必须让缓存失效", () => {
+    // 必须用与 DSH_PAYLOAD_LIMITS 同一个模块实例的 buildSessionFingerprint,
+    // 否则改的是项目副本、测的是 harness 副本, 断言恒真 (假绿)。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-fingerprint-"));
+    const file = path.join(dir, "session.v4.jsonl.zstd");
+    fs.writeFileSync(file, "x");
+    const a = buildSessionFingerprint("dsh", "s1", file, {}, []);
+    const b = buildSessionFingerprint("dsh", "s1", file, {}, []);
+    assert.equal(a, b, "同样的输入必须得到同样的指纹");
+    // 指纹里若不含 budget, 裁剪策略修复后旧分片会被原样复用 (真实事故)。
+    const saved = DSH_PAYLOAD_LIMITS.shardBytes;
+    try {
+      DSH_PAYLOAD_LIMITS.shardBytes = saved - 1;
+      const c = buildSessionFingerprint("dsh", "s1", file, {}, []);
+      assert.notEqual(c, a, "分片预算变化必须使缓存指纹失效");
+    } finally {
+      DSH_PAYLOAD_LIMITS.shardBytes = saved;
+    }
   });
 });

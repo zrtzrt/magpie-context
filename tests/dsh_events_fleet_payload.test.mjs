@@ -443,6 +443,58 @@ describe("单会话详情分片预算 (≤ 12MB)", () => {
     assert.equal(report2.trimmed, false);
     assert.equal(untouched[0].browserCategories[0].items.length, 1, "未超预算不动任何东西");
   });
+
+  it("海量长命令: 分片仍 ≤ 12MB, 命令条数与语义字段不变, 截断带 cmdTruncated/cmdChars", () => {
+    // 真实回归: session-6b287751 有 9358 条命令、cmd 正文 4.8MB, 旧实现的体积估算
+    // 只按每命令 96 字节计 (合计 0.9MB < probeBytes) → 直接跳过测量 → 写出 13.8MB
+    // 分片。这里用合成夹具固定住这条路径, 不依赖本机真实会话。
+    const COUNT = 3000;
+    const CMD_TEXT = "echo " + "x".repeat(4000);
+    const ev = eventBuilder();
+    const events = [ev("turn/start", { turn: 1 })];
+    for (let index = 0; index < COUNT; index += 1) {
+      events.push(ev("tool/call", {
+        callId: "cmd" + index,
+        name: "bash",
+        arguments: JSON.stringify({ command: CMD_TEXT })
+      }));
+      events.push(ev("tool/result", {
+        callId: "cmd" + index,
+        // callId 必须同时挂在 message.source 上: onToolResult 用它反查 callNames,
+        // 只给 data.callId 的话 name 为空, 该事件会被当成无名工具直接丢弃。
+        message: { role: "tool", source: { callId: "cmd" + index }, content: [{ type: "text", text: "ok" }] }
+      }));
+    }
+    events.push(ev("turn/end", { turn: 1 }));
+    const fixture = writeDshSession(events, { id: "sess-many-commands", sessionId: "sess-many-commands" });
+
+    const folded = foldDshSession(fixture.filePath, fixture.meta);
+    const bytes = Buffer.byteLength(JSON.stringify(folded), "utf8");
+    assert.ok(bytes <= DSH_PAYLOAD_LIMITS.shardBytes, "单分片必须 ≤ 12MB, 实际 " + (bytes / 1048576).toFixed(2) + "MB");
+    assert.equal(folded.commands.length, COUNT, "命令条数不得被裁掉");
+
+    const truncated = folded.commands.filter((command) => command.cmdTruncated === 1);
+    assert.ok(truncated.length > 0, "这么多长命令必须触发命令原文截断");
+    for (const command of truncated) {
+      assert.equal(command.cmdChars, CMD_TEXT.length, "cmdChars 必须记录原文长度");
+      assert.ok(command.cmd.length < command.cmdChars, "截断后长度必须小于原文");
+      assert.ok(CMD_TEXT.startsWith(command.cmd), "截断必须保留原文前缀");
+      assert.equal(command.status, "completed", "截断不得改动命令状态");
+      // program 由命令原文推导 (echo … → echo), 截断后前缀不变, 归类必须照旧
+      assert.equal(command.program, "echo", "截断不得改动 program 归类");
+      // background 是布尔标记 (未后台运行为 false), 截断不得把它翻成 true
+      assert.notEqual(command.background, true, "截断不得改动 background 标记");
+    }
+    // 未被截断的命令必须原样保留
+    for (const command of folded.commands.filter((item) => item.cmdTruncated !== 1)) {
+      assert.equal(command.cmd, CMD_TEXT);
+    }
+    assert.equal(folded.sessionMeta.commandsTruncated, truncated.length, "sessionMeta 必须记录截断条数");
+    assert.ok(folded.sessionMeta.commandsKeepChars > 0, "sessionMeta 必须记录保留字符数");
+    assert.equal(folded.sessionMeta.payloadBudget.overHardLimit, false, "修好之后不得再报超硬上限");
+    // 语义统计必须与全量一致: 条数、状态、总耗时
+    assert.equal(folded.stats.commandStats.runs, COUNT, "命令统计口径不能受截断影响");
+  });
 });
 
 describe("真实会话抽检 (有真实数据时)", () => {

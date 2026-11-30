@@ -39,7 +39,10 @@ export async function loadDaemon() {
       daemonCode.slice(idxEnd) + 
       "\n\n" + 
       payloadCode + 
-      `\nexport { parseAntigravitySession, parseDshSession, buildDshContextPayload, estimateTokens, getModelLimit, formatK, trimDetailPayloadInPlace };\n`;
+      // trimDetailPayloadInPlace 现在由 daemon.mjs 自己 export, 这里再列一次会
+      // 触发 "Duplicate export" —— 包装模块只负责把 buildContextDataset 内部的
+      // formatK / buildDshContextPayload 提升到模块作用域。
+      `\nexport { parseAntigravitySession, parseDshSession, buildDshContextPayload, estimateTokens, getModelLimit, formatK };\n`;
   } else {
     wrapperCode = daemonCode + `\nexport { parseAntigravitySession, parseDshSession, estimateTokens, getModelLimit };\n`;
   }

@@ -6,7 +6,7 @@ import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 
 // DSH 真实事件流折叠器 (zstd 全量解压 + 逐事件统计, 无任何公式/常量兜底)
-import { foldDshSession } from "./dsh-events.mjs";
+import { foldDshSession, DSH_PAYLOAD_LIMITS, DSH_EVENT_BOUNDS } from "./dsh-events.mjs";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 
@@ -2625,7 +2625,7 @@ function statFileSignature(filePath) {
   }
 }
 
-function buildSessionFingerprint(agent, sid, sourcePath, meta, usageReqs) {
+export function buildSessionFingerprint(agent, sid, sourcePath, meta, usageReqs) {
   const files = [];
   const addFile = (filePath) => {
     if (!filePath) return;
@@ -2647,6 +2647,11 @@ function buildSessionFingerprint(agent, sid, sourcePath, meta, usageReqs) {
   return stableHash(
     JSON.stringify({
       v: PARSE_CACHE_VERSION,
+      // 裁剪策略也是输入: 分片预算 / 命令原文上限变了, 旧分片就不再是「同一份结果」。
+      // 少了这一项, 会话文件没变时会一直复用旧分片 —— 修好的裁剪逻辑永远不生效,
+      // 实测表现为「测试全绿, 但 page/data 里还是那个 13.8MB 的文件」。
+      budget: DSH_PAYLOAD_LIMITS.shardBytes,
+      cmdChars: DSH_EVENT_BOUNDS.maxCommandChars,
       agent,
       sid: String(sid),
       files,
@@ -4161,7 +4166,7 @@ export function buildDetailFileMap(sessions) {
  */
 const DETAIL_PAYLOAD_SOFT_LIMIT = 12 * 1024 * 1024;
 
-function trimDetailPayloadInPlace(session) {
+export function trimDetailPayloadInPlace(session) {
   const bytesOf = () => Buffer.byteLength(JSON.stringify(session), "utf8");
   let bytes = bytesOf();
   if (bytes <= DETAIL_PAYLOAD_SOFT_LIMIT) return session;
@@ -4262,6 +4267,52 @@ function trimDetailPayloadInPlace(session) {
     bytes = bytesOf();
   }
 
+  // ②d2 仍然超限: 旧轮次的消息只保留「角色 + token + 截断摘要」。
+  //   页面只在 dshContext 的 fullText/textPool 都缺失时, 才用 turns[].messages 兜底取正文
+  //   (page/app.js getBandFullText); 旧轮次丢掉 toolCallId/toolCalls/exitCode 等不影响阅读路径,
+  //   保留 role/tokens/snippet 仍能辨认「哪一轮说了什么」。最近 20 轮不动。
+  if (bytes > DETAIL_PAYLOAD_SOFT_LIMIT && Array.isArray(session.turns) && session.turns.length > 20) {
+    const keepTurns = 20;
+    const turnCut = session.turns.length - keepTurns;
+    let compactedTurns = 0;
+    for (let ti = 0; ti < turnCut; ti += 1) {
+      const turn = session.turns[ti];
+      if (!turn || !Array.isArray(turn.messages) || turn.messages.length === 0) continue;
+      if (turn.messagesCompact === 1) continue;
+      turn.messages = turn.messages.map((msg) => {
+        const compact = { idx: msg && msg.idx, role: msg && msg.role, tokens: msg && msg.tokens };
+        if (msg && typeof msg.snippet === "string" && msg.snippet !== "") {
+          compact.snippet = msg.snippet.length > 80 ? msg.snippet.slice(0, 80) + "…" : msg.snippet;
+        }
+        if (msg && typeof msg.fullText === "string" && msg.fullText !== "") compact.fullText = msg.fullText;
+        return compact;
+      });
+      turn.messagesCompact = 1;
+      compactedTurns += 1;
+    }
+    if (compactedTurns > 0) {
+      trims.push("oldTurns.messagesCompact>20");
+      bytes = bytesOf();
+    }
+  }
+
+  // ②d3 仍然超限: 旧轮次的消息列表整体丢弃 (保留轮级统计与 userText), 显式标记。
+  if (bytes > DETAIL_PAYLOAD_SOFT_LIMIT && Array.isArray(session.turns) && session.turns.length > 20) {
+    const keepTurns = 20;
+    let dropped = 0;
+    for (let ti = 0; ti < session.turns.length - keepTurns; ti += 1) {
+      const turn = session.turns[ti];
+      if (!turn || !Array.isArray(turn.messages) || turn.messages.length === 0) continue;
+      turn.messages = [];
+      turn.messagesTrimmed = true;
+      dropped += 1;
+    }
+    if (dropped > 0) {
+      trims.push("oldTurns.messages=[]");
+      bytes = bytesOf();
+    }
+  }
+
   // ②e 仍然超限: 旧步骤的 DNA 条带丢弃 (保留最近 60 步; 页面会用分类骨架兜底绘制)。
   if (bytes > DETAIL_PAYLOAD_SOFT_LIMIT && dc && Array.isArray(dc.steps) && dc.steps.length > 60) {
     const dnaCut = dc.steps.length - 60;
@@ -4283,7 +4334,9 @@ function trimDetailPayloadInPlace(session) {
   // ②g 仍然超限: 命令记录瘦身 —— 页面命令卡只用 cmd/program/status/ms/background/time/turn/step/tag,
   //     label/jobId/outChars/outTruncated/codeMode/nested 均不读; 超长 cmd 原文保留前 300 字符。
   if (bytes > DETAIL_PAYLOAD_SOFT_LIMIT && dc && Array.isArray(dc.commands) && dc.commands.length > 0) {
-    const KEEP = new Set(["cmd", "program", "status", "ms", "background", "time", "turn", "step", "tag", "tool", "isError", "exitCode", "killed"]);
+    // cmdTruncated / cmdChars 必须保留: 它们是「原文被截断」的唯一凭证, 删掉之后
+    // 页面只会看到一条短命令, 无从知道那是裁剪而不是用户原本就这么写的。
+    const KEEP = new Set(["cmd", "program", "status", "ms", "background", "time", "turn", "step", "tag", "tool", "isError", "exitCode", "killed", "cmdTruncated", "cmdChars", "codeMode", "nested", "seq", "jobId", "outChars", "outTruncated"]);
     let slimmed = 0;
     for (const command of dc.commands) {
       if (!command || typeof command !== "object") continue;
@@ -4552,9 +4605,13 @@ export function writeContextDataset(sessions, summary) {
     // 含 fleet 子代理的会话例外: linkFleetSubagentSessions() 会改写匹配结果, 仍需校验哈希。
     const fleetSubagents = session?.dshContext?.fleet?.subagents;
     const hasDynamicFleet = Array.isArray(fleetSubagents) && fleetSubagents.length > 0;
+    // 已落盘的旧分片本身就超过硬上限时, 绝不能因为「缓存命中」继续复用:
+    // 那意味着一次裁剪策略修复永远修不到它 (实测 13.8MB 的分片一直被原样保留)。
+    const previousOversize = typeof previousEntry?.bytes === "number" && previousEntry.bytes > DETAIL_PAYLOAD_SOFT_LIMIT;
     if (
       session.__cacheHit === true &&
       !hasDynamicFleet &&
+      !previousOversize &&
       previousEntry &&
       previousEntry.id === id &&
       typeof knownSize === "number" &&

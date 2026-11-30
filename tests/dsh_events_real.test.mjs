@@ -660,7 +660,30 @@ dReal("DSH 浏览器明细文本池 + 体积硬上限", () => {
     assert.equal(folded.steps.length, full.steps.length, "steps 长度不能变");
     assert.equal(folded.stats.stepsCount, full.stats.stepsCount);
     assert.deepEqual(folded.stats, full.stats, "stats 不能受裁剪影响");
-    assert.deepEqual(folded.commands, full.commands, "commands 不能受裁剪影响");
+    // commands 的条数、顺序与全部语义字段一律不变。
+    // 唯一允许的差异: 分片超 12MB 硬上限时, 展示用的 cmd 原文被截断,
+    // 且必须带 cmdTruncated=1 + cmdChars (原长度), 并保留原文前缀。
+    // 未截断的命令必须与全量折叠逐字节相等 —— 否则「裁剪只动 UI 明细」就是空话。
+    assert.equal(folded.commands.length, full.commands.length, "commands 条数不能变");
+    let truncatedCmds = 0;
+    for (let index = 0; index < folded.commands.length; index += 1) {
+      const trimmed = folded.commands[index];
+      const whole = full.commands[index];
+      if (trimmed.cmdTruncated === 1) {
+        truncatedCmds += 1;
+        assert.equal(trimmed.cmdChars, String(whole.cmd || "").length, "cmdChars 必须记原长度");
+        assert.ok(String(whole.cmd || "").startsWith(trimmed.cmd), "截断必须保留原文前缀");
+        const { cmd, cmdTruncated, cmdChars, ...restTrimmed } = trimmed;
+        const { cmd: _wholeCmd, ...restWhole } = whole;
+        assert.deepEqual(restTrimmed, restWhole, "除 cmd 原文外, 命令的全部语义字段必须一致");
+      } else {
+        assert.deepEqual(trimmed, whole, "未截断的命令必须与全量折叠逐字节相等");
+      }
+    }
+    if (folded.sessionMeta.commandsTruncated) {
+      assert.equal(truncatedCmds, folded.sessionMeta.commandsTruncated, "sessionMeta 必须如实记录截断条数");
+      assert.ok(folded.sessionMeta.commandsKeepChars > 0, "sessionMeta 必须记录保留字符数");
+    }
     assert.deepEqual(folded.fileOps, full.fileOps, "fileOps 不能受裁剪影响");
     assert.deepEqual(folded.turns, full.turns);
     assert.deepEqual(folded.tokenStats, full.tokenStats);
