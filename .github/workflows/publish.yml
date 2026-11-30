@@ -94,12 +94,26 @@ jobs:
           if grep -qE 'sk-[A-Za-z0-9]{16,}' packed-index.js; then echo "tarball 索引含密钥"; exit 1; fi
           echo "tarball files: $(wc -l < tarball-files.txt)"
       - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
+        # 幂等: 重跑一个已发布的 tag 不应因为「版本已存在」而红 —— 这通常意味着
+        # 上一次已经发成功, 只是后面的步骤失败了 (例如 Release 已存在)。
+        run: |
+          PKG=$(node -p "require('./package.json').name")
+          VER=$(node -p "require('./package.json').version")
+          if npm view "$PKG@$VER" version >/dev/null 2>&1; then
+            echo "$PKG@$VER 已在 registry 上, 跳过发布"
+          else
+            npm publish --provenance --access public
+          fi
       - name: Create GitHub Release with tarball
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TGZ="$(cat tarball-name.txt)"
-          gh release create "$GITHUB_REF_NAME" "$TGZ" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          # 幂等: Release 可能已经由人工/其他流程建好, 这里只补挂 tarball。
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$TGZ" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$TGZ" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi
