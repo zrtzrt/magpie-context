@@ -63,17 +63,23 @@ test("端口被外部程序占用时自动换端口, 而不是报失败让宿主
   }
 });
 
-test("端口上已是本插件自己的服务时复用, 不再监听", async () => {
+// 端口契约（1.2.6 起）: 只绑空闲端口, 绝不复用任何已被占用的端口 ——
+// 包括「看起来是本插件自己」的那个。复用会让人分不清谁在服务: 上一代进程可能
+// 属于另一个宿主、可能已经半死, 而 health 却报告一切正常。
+test("端口上已是本插件自己的服务时也不复用, 仍然换端口自己监听", async () => {
   const port = takePort();
   const twin = await listenOn(port, (_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "magpie-context", watcher: true }));
+    res.end(JSON.stringify({ ok: true, app: "magpie-context", service: "magpie-context", port, watcher: true }));
   });
   try {
     const result = await service({}, { port });
     assert.equal(result.ok, true);
-    assert.equal(result.port, port, "应复用已有实例的端口");
-    assert.equal(result.owning, false, "复用方不拥有服务, 不应再起 watcher");
+    assert.equal(result.port, port + 1, "自己上一代实例占用的端口同样必须跳过");
+    assert.equal(result.owning, true, "必须是本进程自己监听, 不能挂在别人的服务上");
+    const health = await fetch("http://127.0.0.1:" + result.port + "/health").then((r) => r.json());
+    assert.equal(health.app, "magpie-context");
+    assert.equal(health.port, result.port, "health 必须报实际端口");
   } finally {
     await closeServer(twin);
   }

@@ -10,13 +10,23 @@
 // a second instance would call listen() on the same port, get EADDRINUSE, report
 // ok:false, and the host would retry forever. State lives on globalThis so every
 // instance in this process shares one server and one watcher.
+//
+// Port contract: the service never reuses a port it did not just bind itself. Every
+// candidate is probed with a real listen() on 127.0.0.1 and the first free one wins,
+// so a port squatted by another plugin (or by our own previous generation) is always
+// skipped instead of silently shared. The host does not validate port conflicts, so
+// "bind free or fail loudly" is the only behaviour that cannot produce a wrong service.
 const http = require("node:http");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const DEFAULT_PORT = 3457;
-const PORT_SCAN_LIMIT = 10;
+// 候选端口 = preferred .. preferred + PORT_SCAN_SPAN - 1
+const PORT_SCAN_SPAN = 10;
+// 这两种错误说明「这个端口现在不归我们」, 换下一个; 其它错误立刻抛, 不静默吞掉。
+const RETRYABLE_BIND_CODES = ["EADDRINUSE", "EACCES"];
 const SERVICE_HOST = "127.0.0.1";
+// health 里的 app 字段就是它, 也是启动日志里的 [name]。
 const SERVICE_ID = "magpie-context";
 const DEFAULT_CLI_PATH = path.join(__dirname, "bin", "magpie-context.mjs");
 const IS_BUN = Boolean(process.versions && process.versions.bun);
@@ -25,7 +35,7 @@ const LOG_MAX_BYTES = 512 * 1024;
 
 function serviceState() {
   if (!globalThis[STATE_KEY]) {
-    globalThis[STATE_KEY] = { started: false, port: null, watcher: null, server: null, signalsBound: false };
+    globalThis[STATE_KEY] = { started: false, port: null, watcher: null, server: null, signalsBound: false, pendingStart: null };
   }
   return globalThis[STATE_KEY];
 }
@@ -153,39 +163,19 @@ function healthPayload() {
   const lockPid = lockWatcherPid();
   return {
     ok: true,
+    // app 是端口探测契约里的身份字段: 页面/脚本据此确认「这个端口上真的是本插件」。
+    app: SERVICE_ID,
+    // service 是 1.2.5 及更早版本就在用的字段, 保留以保持向后兼容。
     service: SERVICE_ID,
     // detached 的 watcher 可能是上一次宿主生命周期留下的, 只要锁里那个 pid
     // 还活着, 数据就在被维护 —— 只报自己的子进程会谎报 false。
     watcher: ownChild || lockPid !== null,
     watcherPid: ownChild ? state.watcher.pid : lockPid,
     pid: process.pid,
+    // 实际监听端口(可能因回退不等于首选端口)。
     port: state.port || DEFAULT_PORT,
     cache: stats
   };
-}
-
-// 端口被占时必须区分「是我自己」和「别人」: 前者应复用而不是报失败, 否则宿主会
-// 把一次正常的重复加载当成启动失败并无限重试。
-function probeOwnService(port) {
-  return new Promise((resolve) => {
-    const request = http.get(
-      { host: SERVICE_HOST, port, path: "/health", timeout: 800 },
-      (response) => {
-        let body = "";
-        response.on("data", (chunk) => { body += chunk; });
-        response.on("end", () => {
-          try {
-            const payload = JSON.parse(body);
-            resolve(Boolean(payload && payload.service === SERVICE_ID));
-          } catch (_) {
-            resolve(false);
-          }
-        });
-      }
-    );
-    request.on("timeout", () => { request.destroy(); resolve(false); });
-    request.on("error", () => resolve(false));
-  });
 }
 
 function listenOnce(port) {
@@ -208,30 +198,63 @@ function listenOnce(port) {
     });
     candidate.listen(port, SERVICE_HOST, () => {
       state.server = candidate;
+      // 立即写入实际端口: listen 回调一返回就可能有人连上来, 此刻 /health
+      // 必须已经报真实端口, 而不是还在报首选端口。
+      state.port = port;
       resolve({ ok: true, port, server: candidate });
     });
   });
 }
 
-// 依次尝试端口: 自己人 → 复用; 外部占用 → 换下一个, 最多扫 PORT_SCAN_LIMIT 个。
-async function startHealthServer(preferredPort) {
-  if (process.env.MAGPIE_CONTEXT_SERVICE_DISABLE === "1") return { ok: true, port: preferredPort, owning: false };
-  for (let offset = 0; offset < PORT_SCAN_LIMIT; offset += 1) {
-    const port = preferredPort + offset;
-    if (port > 65535) break;
+// 端口契约: 只绑空闲端口。
+//
+// 逐个别直接 listen(127.0.0.1:候选) —— listen 本身就是最可靠的占用探测, 比先探测
+// 再绑定少一个 TOCTOU 窗口。EADDRINUSE / EACCES 说明这个端口不归我们(占用者是
+// 外部程序、另一个插件, 还是本插件上一代进程, 一律不看), 换 preferred+1 继续;
+// 其它错误(权限以外的真实故障)立刻抛出, 不做「跳过继续」的静默降级。
+async function bindFreePort(preferred, span = PORT_SCAN_SPAN) {
+  const last = Math.min(preferred + Math.max(1, span) - 1, 65535);
+  const tried = [];
+  for (let port = preferred; port <= last; port += 1) {
     const result = await listenOnce(port);
-    if (result.ok) return { ok: true, port, owning: true };
-    if (result.code !== "EADDRINUSE") {
-      console.error("[magpie-context] cannot start service on " + port + ":", result.code || "unknown");
-      continue;
-    }
-    if (await probeOwnService(port)) {
-      // 本进程的旧实例或另一个插件副本已经在这个端口上提供服务, 复用它。
-      return { ok: true, port, owning: false, reused: true };
+    if (result.ok) return { port, server: result.server, preferred, tried };
+    tried.push(port + ":" + (result.code || "unknown"));
+    if (!RETRYABLE_BIND_CODES.includes(result.code)) {
+      const error = new Error(
+        "[magpie-context] cannot bind " + SERVICE_HOST + ":" + port + " (" + (result.code || "unknown") + ")"
+      );
+      error.code = result.code || "EBIND";
+      error.port = port;
+      error.preferred = preferred;
+      error.tried = tried;
+      throw error;
     }
   }
-  console.error("[magpie-context] no free port in " + preferredPort + ".." + (preferredPort + PORT_SCAN_LIMIT - 1));
-  return { ok: false, port: preferredPort, owning: false };
+  // span 用尽: 明确抛出, 绝不「静默失败」让宿主以为服务起来了。
+  const error = new Error(
+    "[magpie-context] no free port in " + preferred + ".." + last +
+    " (tried " + tried.join(", ") + ")"
+  );
+  error.code = "ENOPORT";
+  error.preferred = preferred;
+  error.span = span;
+  error.tried = tried;
+  throw error;
+}
+
+// 实际端口必须可被发现: 启动日志是「宿主日志里能查到」的那一半, /health 是另一半。
+function logListening(actualPort, preferredPort) {
+  console.log(
+    "[" + SERVICE_ID + "] listening on " + SERVICE_HOST + ":" + actualPort +
+    " (preferred " + preferredPort + ")"
+  );
+}
+
+async function startHealthServer(preferredPort) {
+  if (process.env.MAGPIE_CONTEXT_SERVICE_DISABLE === "1") return { ok: true, port: preferredPort, owning: false };
+  const bound = await bindFreePort(preferredPort);
+  logListening(bound.port, preferredPort);
+  return { ok: true, port: bound.port, owning: true, preferred: preferredPort, fallback: bound.port !== preferredPort };
 }
 
 // 注意: 这里**不**杀 watcher。watcher 是 detached 的, 它的职责就是比宿主活得久
@@ -266,15 +289,37 @@ async function MagpieContextPlugin(_input, options) {
   const preferred = resolvePort(options);
   if (process.env.MAGPIE_CONTEXT_SERVICE_DISABLE === "1") return { ok: true, port: preferred, owning: false };
   // 同一进程内的重复调用: 直接复用, 不再 listen、不再 spawn。
-  if (state.started) return { ok: true, port: state.port || preferred, reused: true, owning: Boolean(state.server) };
+  if (state.started) {
+    // 若首次启动还在绑定中, 必须等它落定再回报端口: 此刻 state.port 还是首选端口,
+    // 直接返回会把「实际回退到了 preferred+1」谎报成 preferred。
+    if (state.pendingStart) {
+      const settled = await state.pendingStart.then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, error })
+      );
+      if (settled.ok) {
+        return { ok: true, port: settled.value.port, reused: true, owning: Boolean(state.server) };
+      }
+      throw settled.error;
+    }
+    return { ok: true, port: state.port || preferred, reused: true, owning: Boolean(state.server) };
+  }
   state.started = true;
   state.port = preferred;
   bindSignals();
-  const result = await startHealthServer(preferred);
-  if (!result.ok) {
-    // 端口全被外部占用: 复位以便宿主下一次调用还能重试, 而不是谎报复用成功。
+  const startPromise = startHealthServer(preferred);
+  state.pendingStart = startPromise;
+  let result;
+  try {
+    result = await startPromise;
+  } catch (error) {
+    // 候选端口全被占(或不可绑定): 先复位, 让宿主下一次调用还能重试;
+    // 然后把错误原样抛出 —— 静默返回 ok:false 会让「端口冲突」在日志里彻底消失。
     state.started = false;
-    return result;
+    state.port = null;
+    throw error;
+  } finally {
+    if (state.pendingStart === startPromise) state.pendingStart = null;
   }
   state.port = result.port;
   if (result.owning) startWatcher();
@@ -287,9 +332,11 @@ module.exports.server = MagpieContextPlugin;
 module.exports.MagpieContextPlugin = MagpieContextPlugin;
 module.exports.__service = {
   DEFAULT_PORT,
+  PORT_SCAN_SPAN,
+  SERVICE_ID,
   healthPayload,
   stopWatcher,
   shutdown,
-  probeOwnService,
+  bindFreePort,
   resetState: () => { shutdown(); delete globalThis[STATE_KEY]; }
 };

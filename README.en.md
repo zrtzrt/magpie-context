@@ -39,10 +39,16 @@ See [Magpie plugin docs](https://usemagpie.ai/docs/zh/plugins) for the page-plug
 >   with the host never finishes, which looks like "the service is healthy but the data is old".
 > - Single-instance is enforced by `page/data/.watch.lock`, not by parent shutdown, so host restarts
 >   never spawn a doomed duplicate.
-> - Reloading the plugin in the same process never double-binds the port: state lives on `globalThis`;
->   if the port is taken by a foreign program the service moves to the next one, and if it is taken by
->   our own older instance it is reused.
-> - Health: `curl 127.0.0.1:3457/health` reports `watcher`/`watcherPid` based on the real process in the lock file.
+> - Ports are **bound only when free**: starting at the preferred port (`magpie.page.service.port`, default
+>   3457) the service really `listen(127.0.0.1)`s on each candidate in `3457..3466` and moves on when it gets
+>   `EADDRINUSE`/`EACCES`. **A port that is already taken is never reused** — not even by our own previous
+>   generation — because otherwise there is no way to tell who is actually serving.
+> - The actual port is discoverable: startup logs `[magpie-context] listening on 127.0.0.1:<actual> (preferred <p>)`;
+>   `curl 127.0.0.1:<actual>/health` returns `app`/`port` (plus `service` kept for backward compatibility) and
+>   `watcher`/`watcherPid` based on the real process in the lock file. When all 10 candidates are taken the
+>   service throws an explicit `ENOPORT` error instead of failing silently.
+> - Reloading the plugin in the same process never double-binds the port: state lives on `globalThis` and the
+>   same server is reused; across processes / previous generations the service always moves to a new port.
 > - Diagnostics: `page/data/.service.log` (truncated past 512 KB).
 
 ---
