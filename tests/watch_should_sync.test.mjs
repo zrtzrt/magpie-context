@@ -76,3 +76,17 @@ test("CLI 被 import 时不得执行命令", async () => {
   const cli = await import("../bin/magpie-context.mjs");
   assert.deepEqual(Object.keys(cli), ["shouldSync"], "除 shouldSync 外不应有其它导出");
 });
+
+test("每次轮询都有新写入时，达到最大陈旧时间仍要同步", () => {
+  for (let tick = 1; tick <= 4; tick++) {
+    const decision = shouldSync(state({
+      signature: "sig-" + tick,
+      observed: "sig-" + (tick - 1),
+      lastSynced: "sig-0",
+      stableSince: NOW + (tick - 1) * QUIET,
+      now: NOW + tick * QUIET
+    }));
+    if (tick * QUIET < STALE) assert.equal(decision.action, "reset");
+    else assert.deepEqual(decision, { action: "sync", reason: "stale" });
+  }
+});

@@ -51,17 +51,12 @@ export function shouldSync(state) {
     maxStaleMs,
     now
   } = state;
-  // 数据源还在变化: 只重置安静计时, 不在这里同步（交给下一次 tick 判定）。
+  if (signature === lastSynced) return { action: "idle" };
+  // 持续写入时每次轮询的签名都不同，重置安静计时前先检查兜底期限。
+  if (now - lastSyncAt >= maxStaleMs) return { action: "sync", reason: "stale" };
   if (signature !== observed) return { action: "reset" };
-  // 变化过但还没同步过: 安静期满或陈旧超时就同步。
-  if (signature !== lastSynced) {
-    const quiet = now - stableSince >= quietMs;
-    const stale = now - lastSyncAt >= maxStaleMs;
-    if (quiet) return { action: "sync", reason: "quiet" };
-    if (stale) return { action: "sync", reason: "stale" };
-    return { action: "wait" };
-  }
-  return { action: "idle" };
+  if (now - stableSince >= quietMs) return { action: "sync", reason: "quiet" };
+  return { action: "wait" };
 }
 
 function reportTarget() {
@@ -190,6 +185,8 @@ async function runWatch() {
           stableSince = now;
         } else if (decision.action === "sync") {
           syncNow();
+          observed = lastSynced;
+          stableSince = Date.now();
         }
       } catch (error) {
         console.error("[magpie-context] 检查数据源失败:", error.message);
