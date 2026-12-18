@@ -27,6 +27,7 @@ fs.writeFileSync(
 );
 
 process.env.HOME = tmpHome;
+delete process.env.CODEX_HOME;
 process.env.MAGPIE_CONTEXT_PAGE_DIR = pageDir;
 const daemon = await loadDaemon();
 

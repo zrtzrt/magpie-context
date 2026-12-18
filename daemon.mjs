@@ -1948,7 +1948,7 @@ export function parseCodexSession(filePath, meta, usageReqs = []) {
     if (tsMs > 0) lastMs = Math.max(lastMs, tsMs);
 
     if (type === "session_meta") {
-      sessionId = String(payload.session_id || payload.id || sessionId);
+      sessionId = String(payload.id || payload.session_id || sessionId);
       cwd = String(payload.cwd || cwd);
       const bi = payload.base_instructions;
       if (bi && typeof bi.text === "string" && bi.text !== "") systemText = bi.text;
@@ -2320,34 +2320,43 @@ export function parseCodexSession(filePath, meta, usageReqs = []) {
 /**
  * 4. 构建全量会话大盘数据
  */
-/**
- * 扫描 Codex rollout 文件 (~/.codex/archived_sessions + ~/.codex/sessions)。
- * 同一 thread 会被切成多个 rollout 文件 (session_meta.session_id 相同) → id 用 codex-<session_id>,
- * 冲突时按文件时间追加序号, 保证会话 id / 详情分片文件名唯一且稳定。
- * 抽成独立函数: 便于单测直接断言扫描结果 (会话数 / id 唯一性 / agent 归属)。
- */
-export function collectCodexRolloutMetas() {
-    const out = {};
-  // 3) Codex: ~/.codex/archived_sessions/rollout-*.jsonl (每行一个 JSON 记录; 可能被 Codex 持续追加)
-  //    同一 thread 会被切成多个 rollout 文件 (session_meta.session_id 相同) → id 用 codex-<session_id>,
-  //    冲突时按文件时间追加序号, 保证会话 id / 详情分片文件名唯一且稳定。
-  const codexRoots = [
-    path.join(HOME, ".codex/archived_sessions"),
-    path.join(HOME, ".codex/sessions")
-  ];
-  const codexEntries = [];
-  for (const root of codexRoots) {
-    if (!fs.existsSync(root)) continue;
-    let names = [];
-    try { names = fs.readdirSync(root); } catch (e) { names = []; }
-    for (const name of names) {
-      if (!/^rollout-.*\.jsonl$/.test(name)) continue;
-      const filePath = path.join(root, name);
-      let stat = null;
-      try { stat = fs.statSync(filePath); } catch (e) { stat = null; }
-      if (!stat || !stat.isFile()) continue;
-      codexEntries.push({ filePath, stat });
+// 保留平铺归档，也读取 sessions/YYYY/MM/DD。轮询只遍历文件，不解析日志头。
+function codexRolloutFiles() {
+  const homes = new Set([path.join(HOME, ".codex"), path.join(HOME, ".codex-chatgpt")]);
+  if (process.env.CODEX_HOME && path.isAbsolute(process.env.CODEX_HOME)) {
+    homes.add(path.resolve(process.env.CODEX_HOME));
+  }
+  const files = new Set();
+  const dateParts = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
+  function visit(dir, depth) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory() && dateParts[depth]?.test(entry.name)) {
+        visit(file, depth + 1);
+      } else if (entry.isFile() && /^rollout-.*\.jsonl$/.test(entry.name)) {
+        files.add(file);
+      }
     }
+  }
+  const roots = new Set();
+  for (const home of homes) {
+    for (const name of ["sessions", "archived_sessions"]) {
+      try { roots.add(fs.realpathSync(path.join(home, name))); } catch { /* 目录不存在 */ }
+    }
+  }
+  for (const root of roots) visit(root, 0);
+  return files;
+}
+
+// 同一线程的多个分段沿用原有的序号规则，独立子线程使用自己的 id。
+export function collectCodexRolloutMetas() {
+  const out = {};
+  const codexEntries = [];
+  for (const filePath of codexRolloutFiles()) {
+    try { codexEntries.push({ filePath, stat: fs.statSync(filePath) }); }
+    catch { /* 文件可能已归档 */ }
   }
   codexEntries.sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs);
   const codexIdUsed = new Map();
@@ -2362,7 +2371,7 @@ export function collectCodexRolloutMetas() {
       const firstLine = headText.split("\n").find(line => line.trim() !== "") || "";
       const head = JSON.parse(firstLine);
       const payload = head && head.payload ? head.payload : {};
-      sid = String(payload.session_id || payload.id || "");
+      sid = String(payload.id || payload.session_id || "");
     } catch (e) {
       sid = "";
     }
@@ -2512,9 +2521,9 @@ export function getDataSourceSignature() {
     }
   } catch (_) { /* 没有 Antigravity 数据源 */ }
 
-  // Codex: 复用 rollout 收集器; 它只返回元数据, 这里再按文件 stat 归一化
+  // Codex: 与全量扫描共用路径发现逻辑
   try {
-    for (const filePath of Object.keys(collectCodexRolloutMetas())) addFile(filePath);
+    for (const filePath of codexRolloutFiles()) addFile(filePath);
   } catch (_) { /* 没有 Codex 数据源 */ }
 
   addFile(USAGE_JSONL_PATH);

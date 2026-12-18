@@ -249,6 +249,9 @@ async function runDoctor() {
     ["Magpie 会话", path.join(home, ".cache/magpie/sessions.json")],
     ["DSH", path.join(home, ".dsh")],
     ["Codex", path.join(home, ".codex")],
+    ["Codex (ChatGPT)", path.join(home, ".codex-chatgpt")],
+    ...(process.env.CODEX_HOME && path.isAbsolute(process.env.CODEX_HOME)
+      ? [["Codex (CODEX_HOME)", process.env.CODEX_HOME]] : []),
     ["Antigravity", path.join(home, ".gemini/antigravity")]
   ];
   console.log("数据源：");
