@@ -764,7 +764,8 @@ function parseAntigravitySession(sessionId, cwd, title, start, last, meta, usage
                 tokenDelta: sTokens,
                 breakdown: {
                   systemTokens: sTokens,
-                  toolsTokens: 0,
+                  // 与 USER_INPUT 起始轮同一口径: 工具声明按估算基线计入, 不再首轮记 0、后续轮记 3200
+                  toolsTokens: 3200,
                   userTokens: 0,
                   assistantTokens: 0,
                   toolResultTokens: 0
@@ -3568,20 +3569,41 @@ function buildDshContextPayload(s) {
       let sum = 0;
       for (const key of Object.keys(bd)) sum += bd[key];
       if (target <= 0 || sum <= 0) return bd;
-      if (sum < target) {
-        // transcript 未逐条枚举的历史上下文 (摘要 / 文件缓存 / 早期工具输出) 计入 tool 类
-        bd.tool += target - sum;
+      // 轮级常量 system/tools 是提示词模板的固定开销, 不随对话增长而缩放。
+      // 旧实现遇到「已枚举消息估算 > 该步真实 prompt」时连 tools 一起等比压小,
+      // 造成同一轮内「工具定义」越用越少的假象 (DSH 侧每步工具定义恒定, 口径应一致)。
+      const fixed = bd.system + bd.tools;
+      const variableKeys = ["user", "inject", "skill", "assistant", "tool"];
+      if (target >= fixed) {
+        const budget = target - fixed;
+        let variableSum = 0;
+        for (const key of variableKeys) variableSum += bd[key];
+        if (variableSum < budget) {
+          // transcript 未逐条枚举的历史上下文 (摘要 / 文件缓存 / 早期工具输出) 计入 tool 类
+          bd.tool += budget - variableSum;
+          return bd;
+        }
+        if (variableSum > budget) {
+          // 只缩放 5 类可增长的对话内容, system/tools 固定开销保持原值
+          const scale = budget / variableSum;
+          let scaledVar = 0;
+          let biggest = null;
+          for (const key of variableKeys) {
+            bd[key] = Math.max(0, Math.round(bd[key] * scale));
+            scaledVar += bd[key];
+            if (biggest === null || bd[key] > bd[biggest]) biggest = key;
+          }
+          // 四舍五入余量补到最大的可变类别: 7 类之和恒等于该步真实 prompt
+          if (biggest !== null && scaledVar !== budget) bd[biggest] = Math.max(0, bd[biggest] + (budget - scaledVar));
+        }
         return bd;
       }
-      if (sum > target) {
-        // 该步真实 prompt 小于已枚举内容 (中途压缩/剪枝) → 等比缩放, 保住分类比例
-        const scale = target / sum;
-        for (const key of Object.keys(bd)) bd[key] = Math.max(0, Math.round(bd[key] * scale));
-      }
-      // 四舍五入余量补到最大一类: 7 类之和恒等于该步真实 prompt (堆叠柱不会越界)
+      // target 连固定开销都容不下 (极小 prompt 的估算边界): 退回整体等比缩放, 保证 7 类之和 == 目标
+      const scale = target / sum;
       let scaled = 0;
       let biggest = null;
       for (const key of Object.keys(bd)) {
+        bd[key] = Math.max(0, Math.round(bd[key] * scale));
         scaled += bd[key];
         if (biggest === null || bd[key] > bd[biggest]) biggest = key;
       }

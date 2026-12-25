@@ -117,4 +117,58 @@ describe("每步上下文构成 (step.breakdown) 必须逐步变化", () => {
       try { fs.unlinkSync(filePath); } catch (e) { /* ignore */ }
     }
   });
+
+  it("③ Antigravity: 对话消息估算超过 prompt 时不得压缩固定的 tools/system 开销", async () => {
+    const hugeOutput = "x".repeat(40000);
+    const lines = [
+      createTranscriptLine("USER_INPUT", "请读大文件并汇总", { step_index: 1, created_at: "2026-11-12T12:00:00.000Z" }),
+      createTranscriptLine("PLANNER_RESPONSE", "先读第一个大文件", {
+        step_index: 2, created_at: "2026-11-12T12:00:05.000Z",
+        input_tokens: 10000, cache_read_tokens: 2000, output_tokens: 9000,
+        tool_calls: [{ name: "read_file", args: { Path: "/tmp/big-a.txt" } }]
+      }),
+      createTranscriptLine("GENERIC", hugeOutput, { step_index: 2, status: "success", created_at: "2026-11-12T12:00:06.000Z" }),
+      createTranscriptLine("PLANNER_RESPONSE", "再读第二个大文件", {
+        step_index: 3, created_at: "2026-11-12T12:00:10.000Z",
+        input_tokens: 11000, cache_read_tokens: 1500, output_tokens: 9000,
+        tool_calls: [{ name: "read_file", args: { Path: "/tmp/big-b.txt" } }]
+      }),
+      createTranscriptLine("GENERIC", hugeOutput, { step_index: 3, status: "success", created_at: "2026-11-12T12:00:11.000Z" }),
+      createTranscriptLine("PLANNER_RESPONSE", "全部读完了", {
+        step_index: 4, created_at: "2026-11-12T12:00:15.000Z",
+        input_tokens: 12000, cache_read_tokens: 1500, output_tokens: 300
+      })
+    ];
+    await withMockAntigravityTranscript(lines, async ({ parse }) => {
+      const session = parse();
+      const steps = (session.dshContext && session.dshContext.steps) || [];
+      assert.ok(steps.length >= 3, "应至少产出 3 步, 实际 " + steps.length);
+      assertBreakdownMatchesTotal(steps, "antigravity-fixed-overhead");
+      const toolsSeries = steps.slice(0, 3).map((step) => Number(step.breakdown.tools) || 0);
+      assert.deepEqual(toolsSeries, [3200, 3200, 3200], "同一轮内 tools 固定开销不得随消息累计被压缩: " + toolsSeries.join(","));
+      const systemSeries = steps.slice(0, 3).map((step) => Number(step.breakdown.system) || 0);
+      assert.deepEqual(systemSeries, [4500, 4500, 4500], "同一轮内 system 固定开销不得被压缩: " + systemSeries.join(","));
+      // 可变类别仍随真实对话变化: 第二步累计了第一步的助手输出与工具结果, 应大于第一步
+      assert.ok(Number(steps[1].breakdown.assistant) > Number(steps[0].breakdown.assistant), "assistant 应随消息累计增长");
+    });
+  });
+
+  it("④ Antigravity: 以 SYSTEM_MESSAGE 起始的首轮也计入工具声明基线, 不再记 0", async () => {
+    const lines = [
+      createTranscriptLine("SYSTEM_MESSAGE", "你是运行在 Antigravity 中的编码助手, 请遵守工作区规则。", { step_index: 0, created_at: "2026-11-12T12:10:00.000Z" }),
+      createTranscriptLine("USER_INPUT", "检查当前项目状态", { step_index: 1, created_at: "2026-11-12T12:10:01.000Z" }),
+      createTranscriptLine("PLANNER_RESPONSE", "先看一下目录", {
+        step_index: 2, created_at: "2026-11-12T12:10:05.000Z",
+        input_tokens: 9000, cache_read_tokens: 1000, output_tokens: 120
+      })
+    ];
+    await withMockAntigravityTranscript(lines, async ({ parse }) => {
+      const session = parse();
+      assert.equal(session.turns[0].breakdown.toolsTokens, 3200, "首轮 toolsTokens 应与后续轮同口径");
+      const steps = (session.dshContext && session.dshContext.steps) || [];
+      assert.ok(steps.length >= 1, "应至少产出 1 步");
+      assertBreakdownMatchesTotal(steps, "antigravity-system-first");
+      assert.equal(Number(steps[0].breakdown.tools) || 0, 3200, "首轮工具定义不应显示为 0: " + JSON.stringify(steps[0].breakdown));
+    });
+  });
 });
