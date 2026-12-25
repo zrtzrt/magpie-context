@@ -51,7 +51,7 @@ test("首次 sync 全量解析并写入 parse-cache", () => {
   assert.ok(stats, "syncContextData should return stats");
   assert.equal(stats.sessionCount, 1);
   const cache = readCache();
-  assert.equal(cache.version, 2, "parse-cache 版本必须为 2 (解析口径变化后旧缓存失效)");
+  assert.equal(cache.version, 3, "parse-cache 版本必须为 3 (解析口径变化后旧缓存失效)");
   const keys = Object.keys(cache.entries).filter((key) => key.startsWith("antigravity:"));
   assert.equal(keys.length, 1, "should cache the antigravity session");
   assert.match(cache.entries[keys[0]].fingerprint, /^[0-9a-f]{40}$/);
