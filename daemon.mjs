@@ -1859,6 +1859,8 @@ export function parseCodexSession(filePath, meta, usageReqs = []) {
   }
 
   let sessionId = String((meta && meta.codexSessionId) || "");
+  // fork 出的子线程会重放父线程的 session_meta；身份只取本文件的首个 meta。
+  let sessionMetaSeen = false;
   let cwd = String((meta && meta.cwd) || "");
   let title = String((meta && meta.title) || "");
   let model = String((meta && meta.model) || "");
@@ -1948,7 +1950,10 @@ export function parseCodexSession(filePath, meta, usageReqs = []) {
     if (tsMs > 0) lastMs = Math.max(lastMs, tsMs);
 
     if (type === "session_meta") {
-      sessionId = String(payload.id || payload.session_id || sessionId);
+      if (!sessionMetaSeen) {
+        sessionId = String(payload.id || payload.session_id || sessionId);
+        sessionMetaSeen = true;
+      }
       cwd = String(payload.cwd || cwd);
       const bi = payload.base_instructions;
       if (bi && typeof bi.text === "string" && bi.text !== "") systemText = bi.text;

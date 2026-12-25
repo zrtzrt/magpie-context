@@ -24,13 +24,24 @@ test("Codex: 发现日期目录和自定义目录，区分同一 session 下的�
     fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload }) + "\n");
     return file;
   }
-  rollout(".codex/archived_sessions", "parent");
+  const parent = rollout(".codex/archived_sessions", "parent");
   const child = rollout(".codex-chatgpt/sessions/2026/01/02", "child");
   rollout("custom/sessions/2026/01/03", "worker");
   rollout(".codex/sessions/unrelated", "ignored");
   const metas = daemon.collectCodexRolloutMetas();
   assert.deepEqual(Object.values(metas).map(m => m.codexSessionId).sort(), ["child", "parent", "worker"]);
   assert.equal(daemon.parseCodexSession(child, metas[child]).codexSessionId, "child");
+  // fork 子线程会重放父线程的 session_meta，后出现的父 id 不得覆盖子线程身份。
+  fs.appendFileSync(child, JSON.stringify({ type: "session_meta", payload: { session_id: "parent", id: "parent" } }) + "\n");
+  const forked = daemon.parseCodexSession(child, metas[child]);
+  assert.equal(forked.id, "codex-child");
+  assert.equal(forked.codexSessionId, "child");
+  // 不同线程的 id 来自 payload.id，不随文件 mtime 排序变化。
+  fs.utimesSync(parent, new Date("2026-01-02T00:00:00Z"), new Date("2026-01-02T00:00:00Z"));
+  fs.utimesSync(child, new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+  const reordered = daemon.collectCodexRolloutMetas();
+  assert.equal(reordered[parent].id, "codex-parent");
+  assert.equal(reordered[child].id, "codex-child");
   const before = daemon.getDataSourceSignature();
   fs.appendFileSync(child, "{}\n");
   assert.notEqual(daemon.getDataSourceSignature(), before);
