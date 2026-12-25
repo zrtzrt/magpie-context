@@ -80,7 +80,7 @@ async function runSync() {
     console.warn("索引已写出但为空，页面会显示「还没有本地数据」。");
     return;
   }
-  console.log("[magpie-context] 完成。「上下文」页里点右上角刷新（或重开页面）即可看到数据。");
+  console.log("[magpie-context] 完成。页面会自动检查并显示最新索引，无需手动刷新。");
 }
 
 function isProcessAlive(pid) {

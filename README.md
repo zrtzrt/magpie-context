@@ -142,6 +142,8 @@ DSH 会话直接折叠 `~/.dsh/sessions/**/session.v4.jsonl.zstd` 事件流（`t
 
 早期版本里公式化或常量兜底的数字（`stepsCount = turns × 3`、`speed = 179`、`cacheHitRate = 97.39`、mock 命令 / mock 文件列表等）已全部移除。
 
+**Token 构成口径（v1.2.10 对齐 dsh-context）**：当前上下文的 7 分类与每步构成都是按内容长度估算的值（与 dsh-context 缓存里的估算口径一致），不再按服务商回报的 prompt 总量等比放大；精确的 `promptTokens` / `usage` 仍单独保留展示。工具定义在系统提示词不变时保持稳定，不随对话历史增长而递减；工具结果按唯一 `toolCallId` 取最后一次出现（重放/裁剪后的最终内容），PTC 子调用只用于调用明细、文件活动与命令统计，不重复计入上下文；多条存活的 system/message 求和。`usage.jsonl` 里没有对应真实日志的未关联网关请求不再合成「XX 网关交互」伪会话，页面只展示能从真实日志还原的会话。
+
 ### 开发与测试
 
 ```bash

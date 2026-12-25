@@ -572,6 +572,7 @@ export class DshSessionFolder {
     this.commandsRaw = []; // 兜底用 (dsh-fileops 未就绪时仍能给出真实命令列表)
     this.seenResultKeys = new Set(); // 重放去重 (同 callId + seq 的结果只计一次)
     this.completedCallIds = new Set(); // 已完成调用的 callId (官方结果到达即删 callNames)
+    this.surfaceToolSeqByCallId = new Map(); // 工具结果 callId -> 当前计入上下文的 surface seq (重放时用最新内容替换)
     this.transportParents = new Set(); // 有 ptc 嵌套子调用的父 callId (官方 transport 标记)
     this.commandStatsRaw = { runs: 0, failed: 0, ms: 0, bg: 0 };
 
@@ -1391,8 +1392,18 @@ export class DshSessionFolder {
     const text = blocksToText(message.content);
     const isError = message.isError === true;
     const tokens = estimateMessageSurfaceTokens(message, false);
-    // surface 节点: 每条 tool/result **事件**都记一个 (官方 Snapshot.toolCalls 的口径,
-    // 重放产生的重复结果也计入 —— 这正是 S31/M114/L879 的来源)
+    // 上下文「工具结果」token: 同一个 tool callId 只保留最新一条。事件流会把同一结果重放多次,
+    // 且后一次可能是已被裁剪/折叠后的内容 (269ae064: 47 个 callId 有 62 条结果, 后出现的小结果才是最终上下文),
+    // 官方 dsh-context 的 tool 估算 = 每个 callId 最后一次出现之和 (34806); 逐事件累加会得到 73222。
+    const surfaceKey = callId || ("seq:" + seq);
+    const prevSurfaceSeq = this.surfaceToolSeqByCallId.get(surfaceKey);
+    if (prevSurfaceSeq !== undefined && this.surface.has(prevSurfaceSeq)) {
+      this.dropSurfaceSeqs(new Set([prevSurfaceSeq]));
+      if (this.catNodes && Array.isArray(this.catNodes.tool)) {
+        this.catNodes.tool = this.catNodes.tool.filter((item) => item.seq !== prevSurfaceSeq);
+      }
+    }
+    this.surfaceToolSeqByCallId.set(surfaceKey, seq);
     this.addSurfaceNode(seq, "tool", tokens, name || undefined, {
       toolName: name || "tool",
       title: "工具结果: " + (name || "tool"),
@@ -1401,7 +1412,9 @@ export class DshSessionFolder {
       turn: call && call.turn !== undefined ? call.turn : this.curStep ? this.curStep.turnIdx : undefined,
       step: call && call.step !== undefined ? call.step : this.curStep ? this.curStep.stepInTurn : undefined
     }, surfaceOp);
-    // 重放去重: 同一 callId + seq 的结果只计一次统计 (surface 已计)
+    // 顶层 tool/result 正文含技能全文 (如 run_code 内 tools.skill 的最终结果): 整条归入 skill 分类
+    if (!isError && text.indexOf("<skill_content") !== -1) this.moveSurfaceNodeToSkill(seq);
+    // 重放去重: 同一 callId + seq 的结果只计一次统计
     if (callId !== "") {
       const dedupeKey = "r:" + callId + ":" + seq;
       if (this.seenResultKeys.has(dedupeKey)) return;
@@ -1427,15 +1440,9 @@ export class DshSessionFolder {
     const name = typeof data.name === "string" ? data.name : call ? call.name : "";
     const text = blocksToText(data.content);
     const isError = data.isError === true;
-    const tokens = estimateMessageSurfaceTokens({ content: data.content }, false);
-    this.addSurfaceNode(seq, "tool", tokens, name || undefined, {
-      toolName: name || "tool",
-      title: "工具结果: " + (name || "tool"),
-      snippet: firstTextBlock(data.content, 160),
-      fullText: text, // PTC 子调用输出正文
-      turn: call && call.turn !== undefined ? call.turn : this.curStep ? this.curStep.turnIdx : undefined,
-      step: call && call.step !== undefined ? call.step : this.curStep ? this.curStep.stepInTurn : undefined
-    }, surfaceOp);
+    // PTC 子调用输出不再单独计入上下文「工具结果」token: 它只用于工具调用明细/文件活动/命令统计,
+    // 实际进入模型上下文的是带唯一 toolCallId 的 tool/result 消息。旧实现把 78 条 dispatch 输出
+    // 全部叠加, 导致工具结果 token 再翻一倍 (269ae064 raw 106766, 官方 dsh-context 估算 34806)。
     if (subCallId !== "") {
       const dedupeKey = "p:" + subCallId + ":" + seq;
       if (this.seenResultKeys.has(dedupeKey)) return;
@@ -1525,28 +1532,7 @@ export class DshSessionFolder {
       if (skillName !== "") {
         this.countSkill(skillName, ts);
         // 技能内容在 surface 里属于 skill 分类
-        const node = this.surface.get(seq);
-        if (node && node.cat === "tool") {
-          this.sums.tool -= node.tokens;
-          this.catCounts.tool = Math.max(0, this.catCounts.tool - 1);
-          node.cat = "skill";
-          this.sums.skill += node.tokens;
-          this.catCounts.skill += 1;
-          // catNodes 同步迁移: 只改 surface.cat 会让 skill 分类只有 count/tokens 而没有条目明细,
-          // 页面于是显示「该分类在此步骤有 1 项，但未保留独立条目明细」。
-          const toolRecords = this.catNodes.tool;
-          if (Array.isArray(toolRecords)) {
-            const recordIndex = toolRecords.findIndex((record) => record && record.seq === seq);
-            if (recordIndex >= 0) {
-              const [record] = toolRecords.splice(recordIndex, 1);
-              record.cat = "skill";
-              if (Array.isArray(this.catNodes.skill)) {
-                this.catNodes.skill.push(record);
-                if (this.catNodes.skill.length > 60) this.catNodes.skill.shift();
-              }
-            }
-          }
-        }
+        const node = this.moveSurfaceNodeToSkill(seq);
         this.events.push({
           kind: "inject",
           seq,
@@ -1569,6 +1555,35 @@ export class DshSessionFolder {
       const markers = parseCommandMarkers(text);
       if (markers.exit !== undefined) this.curStep.exitCode = markers.exit;
     }
+  }
+
+  /**
+   * 技能内容在上下文里归入 skill 分类 (官方口径): 实际进入模型的是顶层 tool/result,
+   * 其正文含 <skill_content> 时整条结果都算 skill (例 2f9190ca: 3275 tokens 从 tool 移到 skill, 总和不变)。
+   */
+  moveSurfaceNodeToSkill(seq) {
+    const node = this.surface.get(seq);
+    if (!node || node.cat !== "tool") return node || null;
+    // 官方只在节点没有已知工具名、或工具名就是 skill 时改判; 已知是 run_code 等其它工具的结果仍归 tool
+    if (node.tool !== undefined && node.tool !== "skill") return node;
+    this.sums.tool -= node.tokens;
+    this.catCounts.tool = Math.max(0, this.catCounts.tool - 1);
+    node.cat = "skill";
+    this.sums.skill += node.tokens;
+    this.catCounts.skill += 1;
+    const toolRecords = this.catNodes.tool;
+    if (Array.isArray(toolRecords)) {
+      const recordIndex = toolRecords.findIndex((record) => record && record.seq === seq);
+      if (recordIndex >= 0) {
+        const [record] = toolRecords.splice(recordIndex, 1);
+        record.cat = "skill";
+        if (Array.isArray(this.catNodes.skill)) {
+          this.catNodes.skill.push(record);
+          if (this.catNodes.skill.length > 60) this.catNodes.skill.shift();
+        }
+      }
+    }
+    return node;
   }
 
   countSkill(name, ts) {
@@ -1827,15 +1842,11 @@ export class DshSessionFolder {
       this.systems = this.systems.filter((item) => item.seq < range.start || item.seq > range.end);
     }
     this.systems.push({ seq, time: ts, tokens });
-    if (this.systems.length > 8) this.systems = this.systems.slice(-8);
-    // 官方 Wn (:1565-1569): 取最后一个 tokens>0 的系统提示词
+    // 当前上下文里的系统提示词 = 所有仍存活的 system/message 之和 (被 surfaceOp replace 的旧条目已在上方移除)。
+    // 旧实现只取最后一个 tokens>0 的条目, 遇到追加的小系统消息(如提醒/环境补充)会把主系统提示词整段丢掉:
+    // 例 session-50437e2c 主提示词 13348 + 追加 354 = 13702, 官方缓存 13715; 旧实现只报 354。
     let systemTokens = 0;
-    for (let i = this.systems.length - 1; i >= 0; i -= 1) {
-      if (this.systems[i].tokens > 0) {
-        systemTokens = this.systems[i].tokens;
-        break;
-      }
-    }
+    for (let i = 0; i < this.systems.length; i += 1) systemTokens += this.systems[i].tokens || 0;
     this.systemTokens = systemTokens;
   }
 
@@ -2128,7 +2139,7 @@ function streamSpansOf(stream, fallbackTime) {
 /** 官方 qn/ar: 从 skill 工具结果里取技能名 */
 function skillNameOf(text) {
   if (typeof text !== "string" || text === "") return "";
-  const loaded = /Skill "([^"]+)" loaded/i.exec(text) || /skill:\s*([A-Za-z0-9._-]+)/i.exec(text);
+  const loaded = /<skill_content\s+name="([^"]+)"/i.exec(text) || /Skill "([^"]+)" loaded/i.exec(text) || /skill:\s*([A-Za-z0-9._-]+)/i.exec(text);
   if (loaded && loaded[1]) return loaded[1].slice(0, 80);
   const head = text.split("\n")[0].trim();
   if (head.length > 0 && head.length <= 80) return head;
@@ -2719,11 +2730,13 @@ function buildResult(folder) {
   };
   let rawCategorySum = 0;
   for (const key of Object.keys(rawCategoryTokens)) rawCategorySum += rawCategoryTokens[key] || 0;
-  const currentTokens = lastPrompt > 0 ? lastPrompt : Math.round(rawCategorySum);
-  const calibratedCategories = calibrateBreakdown(rawCategoryTokens, currentTokens);
+  // 官方 dsh-context 口径: current 各分类与 total 都是按内容密度的估算值 (cache current 与我们的 rawTokens 对齐),
+  // 不做按 usage 的等比校准 —— 等比放大会让固定的工具定义/系统提示词随历史增长而「越来越少」。
+  // 服务商精确回报的 prompt/usage 单独保留在 tokenStats / promptTokens。
+  const currentTokens = Math.round(rawCategorySum);
   const curCategories = normalizePercents(CONTEXT_CATEGORY_META.map((meta) => {
     const raw = Math.round(rawCategoryTokens[meta.key] || 0);
-    const tokens = calibratedCategories[meta.key];
+    const tokens = raw;
     return {
       key: meta.key,
       label: meta.label,
@@ -2753,7 +2766,8 @@ function buildResult(folder) {
     for (const key of Object.keys(rawBreakdown)) rawStepSum += rawBreakdown[key] || 0;
     const stepTotal = Number(step.promptTokens) > 0 ? Number(step.promptTokens) : Math.round(rawStepSum);
     step.composedTokens = Math.round(rawStepSum);
-    step.breakdown = calibrateBreakdown(rawBreakdown, stepTotal);
+    // 每步分类保持原始估算 (与官方一致), 不按该步实际 prompt 等比缩放; totalTokens 仍是服务商回报的实际 prompt
+    step.breakdown = rawBreakdown;
     step.totalTokens = stepTotal;
     step.tokenDelta = index === 0 ? stepTotal : stepTotal - previousStepTotal;
     previousStepTotal = stepTotal;
@@ -2850,13 +2864,10 @@ function buildResult(folder) {
   };
   let tokenSum = 0;
   for (const key of Object.keys(tokenCategoryRaw)) tokenSum += tokenCategoryRaw[key] || 0;
-  const calibratedTokenCategories = calibrateBreakdown(
-    tokenCategoryRaw,
-    usageTotal > 0 ? usageTotal : Math.round(tokenSum)
-  );
+  // 计费构成同样保留原始估算, 精确的计费总量 usageTotal 仍单独展示 (不再把估算分类按总量等比放大)
   const tokenCategories = normalizePercents(TOKEN_CATEGORY_META.map((meta) => {
     const raw = Math.round(tokenCategoryRaw[meta.key] || 0);
-    const tokens = calibratedTokenCategories[meta.key];
+    const tokens = raw;
     return {
       key: meta.key,
       label: meta.label,

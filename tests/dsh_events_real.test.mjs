@@ -356,17 +356,24 @@ dReal("DSH 真实事件流折叠 — Token 统计来自真实 usage", () => {
     assert.ok(observedDifferent, "至少一个真实会话的缓存命中率应不同于旧的硬编码 97.39");
   });
 
-  it("当前上下文 7 分类之和 === currentTokens === 末次请求真实 prompt", () => {
+  it("当前上下文 7 分类之和 === currentTokens === 原始估算 (不再按实际 prompt 等比缩放)", () => {
     for (const sample of requireSamples()) {
       const truth = independentTruth(sample.filePath);
       const folded = foldDshSession(sample.filePath);
       const sum = folded.curCategories.reduce((acc, item) => acc + item.tokens, 0);
-      assert.equal(sum, folded.currentContext.currentTokens, "sum(curCategories.tokens) 必须等于 currentTokens");
+      assert.equal(sum, folded.currentContext.currentTokens, "sum(curCategories.tokens) 必须等于估算 currentTokens");
+      assert.equal(sum, folded.currentContext.composedTokens, "currentTokens 必须等于内容估算合计 composedTokens");
+      for (const item of folded.curCategories) {
+        assert.equal(item.tokens, item.rawTokens, "分类 tokens 必须保持原始估算, 不得被等比校准: " + item.key);
+      }
+      for (const step of folded.steps) {
+        assert.ok(step.composedTokens >= 0, "步骤必须保留原始估算合计");
+      }
       if (truth.tokens.lastPrompt > 0) {
         assert.equal(
-          folded.currentContext.currentTokens,
+          folded.currentContext.promptTokens,
           truth.tokens.lastPrompt,
-          "currentTokens 必须等于末次请求的真实 prompt (usage.input+cacheRead+cacheWrite)"
+          "服务商实际 prompt 必须单独保留在 promptTokens (usage.input+cacheRead+cacheWrite)"
         );
       }
       assert.equal(folded.curCategories.length, 7, "当前上下文必须是 7 分类");
