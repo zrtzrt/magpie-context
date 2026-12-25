@@ -190,9 +190,27 @@ test("npm test 指向的文件必须随包发布", () => {
   );
 });
 
-test("页面在无数据时给出引导，而不是误报加载失败", () => {
+test("页面无数据时自动等待后台索引，不再要求用户手动同步", () => {
   const code = read("page", "app.js");
   assert.ok(code.includes("CONTEXT_DATA_PLACEHOLDER"), "页面要识别打包占位索引");
-  assert.ok(code.includes("renderNoDataState"), "需要独立的「还没有数据」态");
-  assert.ok(code.includes("magpie-context sync"), "引导文案要给出真正能跑的同步命令");
+  assert.ok(code.includes("renderNoDataState"), "需要独立的「正在生成索引」等待态");
+  assert.ok(code.includes("正在生成本地索引"), "等待态要说明后台正在生成，完成后自动显示");
+  assert.ok(code.includes("startIndexAutoRefresh();"), "占位态也要启动自动检查，不能 init 早退后停在空页");
+  assert.ok(code.includes("reloadIndexScript()"), "自动检查必须 cache-bust 重新拉取 context-data.js");
+  assert.ok(code.includes("window.CONTEXT_DATA_PLACEHOLDER = false"), "重新加载前必须复位占位标记，否则真实索引会被旧标记一直误判为占位");
+  assert.ok(code.includes("INDEX_AUTO_WAIT_MS = 2000"), "等待后台首次出数应使用 2 秒级轮询");
+  assert.ok(code.includes("magpieBridge.onVisibility"), "切回上下文标签页时应立即检查索引");
+  assert.ok(!code.includes("npx magpie-context sync"), "页面文案不应再要求手动运行同步命令");
+});
+
+test("页面主题色采用 Magpie bridge 注入的 --magpie-* token 并保留独立打开的回退", () => {
+  const css = read("page", "style.css");
+  const root = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")) + 1);
+  for (const token of ["bg", "fg", "muted", "line", "accent", "accent-soft", "pane", "card", "font", "code"]) {
+    assert.ok(root.includes("var(--magpie-" + token), "根变量必须消费 --magpie-" + token + "，跟随 Magpie 主题");
+  }
+  assert.ok(root.includes("--card: var(--magpie-pane"), "随流卡片/工具栏用 pane（壁纸主题下透出背景）");
+  assert.ok(root.includes("--card-raised: var(--magpie-card"), "弹窗等浮层用不透明的 Magpie card token");
+  assert.ok(!/--bg:\s*#/.test(root), "主背景不能硬编码色值（只能作为 var 回退）");
+  assert.ok(!css.includes("--magpie-bg:"), "页面不能自行定义 --magpie-* token 覆盖 bridge");
 });

@@ -26,8 +26,11 @@ magpie plugin add magpie-context      # from npm
 # or: magpie plugin add github:zrtzrt/magpie-context
 
 # The page runs in a sandbox with `connect-src 'none'`, so the plugin's local
-# page.service generates the index in the background. This can also be run manually:
-npx magpie-context sync     # generate/refresh now, then reopen the "Context" tab
+# page.service generates the index in the background automatically. The page waits
+# in a "building index" state and polls until data is ready, then redraws itself;
+# once ready it also re-checks every 30s. No manual command is required.
+# These CLIs are for troubleshooting or forcing an immediate refresh only:
+npx magpie-context sync     # generate/refresh immediately (optional)
 npx magpie-context watch    # optional foreground watcher: poll changes and refresh after a quiet period
 ```
 

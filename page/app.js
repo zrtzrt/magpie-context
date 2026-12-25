@@ -116,6 +116,13 @@
   let prefetchActive = 0;              // 当前在途预取数
   let modalSkeletonTimer = null;       // 弹窗骨架屏淡出定时器
   let isRefreshing = false;            // 刷新按钮防抖
+  // 自动跟随索引 (无需手动刷新/手动跑同步命令): 占位态快速等待后台 watcher 出数,
+  // 就绪后低频轮询, 仅在内容指纹变化时重渲染, 不打扰正在看列表的用户。
+  const INDEX_AUTO_WAIT_MS = 2000;     // 等待后台首次生成索引的轮询间隔
+  const INDEX_AUTO_POLL_MS = 30000;    // 已有索引时的后台刷新间隔
+  let indexAutoTimer = null;
+  let indexAutoChecking = false;
+  let lastIndexToken = "";
 
   let activeModalSessionId = null; // 当前在 Modal 弹窗中打开的会话 ID
   let activeStepIdx = null;        // 当前在弹窗中选中的步骤序号 (null 表示 live 当前末尾请求)
@@ -529,6 +536,9 @@
 
   /** 重新拉取索引脚本 (cache-bust): 同样走 ① <script src> → ② fetch + 内联执行 的兜底链 */
   function reloadIndexScript() {
+    // 生成器写出的真实索引不会清掉占位标记，而重新加载的仍是占位脚本时会再次将它设为 true。
+    // 先复位再加载：否则首屏占位标记会一直残留，轮询拿到真实数据也误判为「未就绪」。
+    try { window.CONTEXT_DATA_PLACEHOLDER = false; } catch (_) { /* 只读 window 的极端环境忽略 */ }
     const src = `context-data.js?ts=${Date.now()}`;
     return injectScriptTag(src, INDEX_SCRIPT_TIMEOUT_MS).catch(() => fetchAndInlineExecute(src, INDEX_SCRIPT_TIMEOUT_MS));
   }
@@ -556,6 +566,12 @@
     }
     reloadIndexScript()
       .then(() => {
+        if (isPlaceholderDataset()) {
+          // 后台还在生成: 不要用空索引覆盖当前界面, 自动轮询会在就绪后接管
+          showToast("后台仍在生成本地索引，请稍候…");
+          return;
+        }
+        lastIndexToken = currentIndexToken();
         applyIndexData();
         showToast("索引已更新");
         // 弹窗打开中: 详情可能已过期, 重新懒加载并重绘
@@ -574,6 +590,66 @@
           elBtnRefresh.classList.remove("is-busy");
         }
       });
+  }
+
+  // --------------------------------------------------------------------------
+  // 自动跟随后台索引 (Magpie page.service / watcher 生成, 页面无需手动命令)
+  // --------------------------------------------------------------------------
+
+  /** 索引内容指纹: 会话数 + 后台写入的 updatedAt/统计, 变化才重渲染 */
+  function currentIndexToken() {
+    const s = window.CONTEXT_SUMMARY || {};
+    const count = Array.isArray(window.CONTEXT_SESSIONS) ? window.CONTEXT_SESSIONS.length : -1;
+    return [count, s.updatedAt || "", s.totalTurns == null ? "" : s.totalTurns].join("|");
+  }
+
+  /** 页面被切走 (Magpie 标签页或浏览器标签页不可见) 时暂停拉取 */
+  function indexPageVisible() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+    if (magpieBridge && magpieBridge.visible === false) return false;
+    return true;
+  }
+
+  function scheduleIndexAutoRefresh(delayMs) {
+    if (indexAutoTimer) clearTimeout(indexAutoTimer);
+    const wait = typeof delayMs === "number"
+      ? delayMs
+      : (isPlaceholderDataset() ? INDEX_AUTO_WAIT_MS : INDEX_AUTO_POLL_MS);
+    indexAutoTimer = setTimeout(runIndexAutoRefresh, wait);
+  }
+
+  /**
+   * 一次自动检查: 重新拉取 context-data.js (cache-bust)。
+   * - 仍是打包占位: 什么都不覆盖, 保持「正在生成」态, 2 秒后再试;
+   * - 已变为真实索引: 自动 applyIndexData + 重绘列表, 用户无需刷新;
+   * - 已有索引: 仅当指纹变化才重绘, 之后每 30 秒低频检查。
+   * 自动检查失败不弹错 (不打扰用户), 手动刷新仍保留明确的成功/失败提示。
+   */
+  async function runIndexAutoRefresh() {
+    indexAutoTimer = null;
+    if (isRefreshing || indexAutoChecking) { scheduleIndexAutoRefresh(); return; }
+    if (!indexPageVisible()) { scheduleIndexAutoRefresh(); return; }
+    indexAutoChecking = true;
+    try {
+      await reloadIndexScript();
+      if (!isPlaceholderDataset()) {
+        const token = currentIndexToken();
+        if (token !== lastIndexToken) {
+          lastIndexToken = token;
+          applyIndexData();
+        }
+      }
+    } catch (_) {
+      /* 后台服务可能正在替换文件: 静默重试, 保留当前界面 */
+    } finally {
+      indexAutoChecking = false;
+      scheduleIndexAutoRefresh();
+    }
+  }
+
+  /** 启动自动检查; 页面重新可见时由 onVisibility / visibilitychange 提前触发 */
+  function startIndexAutoRefresh() {
+    if (!indexAutoTimer) scheduleIndexAutoRefresh();
   }
 
   function getFileLangGlyph(path) {
@@ -775,39 +851,38 @@
 
   /**
    * 数据集是否为「尚未生成」的占位。
-   * npm 安装后 page/context-data.js 是打包时写入的空索引 (window.CONTEXT_DATA_PLACEHOLDER),
-   * 用户跑过一次同步命令才会被真实数据覆盖。
+   * npm 安装后 page/context-data.js 是打包时写入的空索引 (window.CONTEXT_DATA_PLACEHOLDER);
+   * Magpie 加载页面时会调用本插件的 page.service, 由后台 watcher 自动生成真实索引。
+   * 页面在占位态只需自动轮询等待, 不再要求用户手动执行同步命令。
    */
   function isPlaceholderDataset() {
     if (window.CONTEXT_DATA_PLACEHOLDER === true) return true;
     const list = window.CONTEXT_SESSIONS;
-    // 索引脚本压根没加载到 (从 GitHub 安装时仓库里没有这个生成物, 脚本 404)
-    // 与「生成了但会话数为 0」都是「还没有本地数据」, 不是加载失败。
+    // 索引脚本压根没加载到 (脚本尚未就绪/404) 与「生成了但没有任何会话」都先按未就绪处理。
     if (!Array.isArray(list)) return true;
     return list.length === 0 && Object.keys(detailFiles()).length === 0;
   }
 
   /**
-   * 尚未生成本地数据时的引导态。
-   * 这是 npm 安装后的正常首屏 —— 页面插件跑在自己的沙盒里 (connect-src 'none'),
-   * 读不了磁盘也发不出请求, 数据必须由用户在插件目录里跑同步命令生成。
+   * 后台正在生成索引时的等待态 (npm 安装后的正常首屏)。
+   * 页面跑在沙盒里读不了磁盘, 但 Magpie 的 page.service 已在后台同步;
+   * 这里只展示进度说明, runIndexAutoRefresh 会自动拉取生成好的索引并重绘。
    */
   function renderNoDataState() {
     if (!elWorkspaceTree) return;
     elWorkspaceTree.innerHTML = `
-      <div style="padding: 36px 20px; text-align: center; color: var(--muted); max-width: 640px; margin: 0 auto;">
+      <div role="status" aria-live="polite" style="padding: 36px 20px; text-align: center; color: var(--muted); max-width: 640px; margin: 0 auto;">
         <div style="font-size: 24px; margin-bottom: 8px;">🗂️</div>
-        <div style="font-size: 14px; color: var(--fg); margin-bottom: 6px;">还没有本地数据</div>
-        <div style="font-size: 12px; line-height: 1.7; color: var(--faint);">
+        <div style="font-size: 14px; color: var(--fg); margin-bottom: 6px;">正在生成本地索引…</div>
+        <div style="font-size: 12px; line-height: 1.7; color: var(--muted);">
           这个页面只读本机日志（Magpie / DSH / Antigravity / Codex），不联网、也不上传任何内容。<br>
-          安装后需要先跑一次同步命令，把索引写进插件自己的 page 目录：
+          后台服务正在扫描并整理会话，<strong style="color: var(--fg-2); font-weight: 600;">完成后本页会自动显示</strong>，无需手动运行命令。
         </div>
-        <div style="margin: 14px 0 10px; padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,0.12); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); user-select: all; word-break: break-all;">
-          npx magpie-context sync
+        <div style="margin: 14px auto 10px; padding: 9px 12px; border-radius: 8px; background: var(--pill); border: 1px solid var(--line); font-size: 12px; line-height: 1.5; color: var(--fg-2); max-width: 420px;">
+          ⏳ 首次同步通常需要十几秒到一分钟，请稍候…
         </div>
         <div style="font-size: 11.5px; line-height: 1.7; color: var(--faint);">
-          想保持实时就再跑 <code style="font-family: inherit;">npx magpie-context watch</code>，然后重新打开本页。<br>
-          同步只写本地文件，页面按 <code style="font-family: inherit;">&lt;script src&gt;</code> 加载，符合 Magpie 的页面沙盒策略。
+          本页会自动检查索引状态，无需手动刷新。如果长时间仍无数据，请确认插件已启用并重启 Magpie。
         </div>
       </div>
     `;
@@ -3860,7 +3935,7 @@
         + ";top:" + lcTreemapPct(rect.y, H)
         + ";width:" + lcTreemapPct(rect.w, W)
         + ";height:" + lcTreemapPct(rect.h, H)
-        + ";background:color-mix(in srgb, " + color + " 13%, #14151a)";
+        + ";background:color-mix(in srgb, " + color + " 13%, var(--card))";
 
       // 分类标签: 仅占比 ≥18% 才显示「分类名 + 百分比」
       let labelH = 0;
@@ -3916,7 +3991,7 @@
             + ";top:" + lcTreemapPct(r.y + labelH + 1, rect.h)
             + ";width:" + lcTreemapPct(r.w, rect.w)
             + ";height:" + lcTreemapPct(r.h, rect.h)
-            + ";background:color-mix(in srgb, " + color + " " + shade + "%, #14151a)";
+            + ";background:color-mix(in srgb, " + color + " " + shade + "%, var(--card))";
           if (r.w >= 70 && r.h >= 26) {
             const labelEl = document.createElement("span");
             labelEl.className = "lc-map-item-label";
@@ -5375,6 +5450,14 @@
   function init() {
     initEvents();
 
+    // 页面重新可见时立刻检查索引 (Magpie bridge + 标准 visibilitychange, 独立打开也生效)
+    if (magpieBridge && typeof magpieBridge.onVisibility === "function") {
+      magpieBridge.onVisibility((visible) => { if (visible) scheduleIndexAutoRefresh(0); });
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") scheduleIndexAutoRefresh(0);
+    });
+
     // 首屏: 骨架屏 (静态 HTML 已在解析期可见) 先出, 索引数据就绪后渲染真实内容并淡出
     renderPageSkeleton();
 
@@ -5386,11 +5469,14 @@
         revealPageContent();
         hidePageSkeleton();
       });
+      // 后台服务生成索引期间自动等待: 占位态每 2 秒检查一次, 就绪后自动重绘真实列表
+      startIndexAutoRefresh();
       return;
     }
 
     const hasIndex = Array.isArray(window.CONTEXT_SESSIONS);
     if (hasIndex) {
+      lastIndexToken = currentIndexToken();
       // 索引脚本是阻塞式前置脚本, 到这里数据已就绪 → 下一帧渲染, 保证骨架至少可见一帧
       requestAnimationFrame(() => {
         renderMainStats();
@@ -5398,16 +5484,20 @@
         revealPageContent();
         hidePageSkeleton();
       });
+      // 已有数据也保持自动更新: 后台 watcher 写入新索引后本页自动重绘
+      startIndexAutoRefresh();
       return;
     }
 
     // 索引缺失 (脚本加载失败/被缓存拦截) → 重新拉取一次; 仍失败则展示可读空态而不是白屏
     reloadIndexScript()
       .then(() => {
+        if (!isPlaceholderDataset()) lastIndexToken = currentIndexToken();
         renderMainStats();
         renderWorkspaceTree();
         revealPageContent();
         hidePageSkeleton();
+        startIndexAutoRefresh();
       })
       .catch(() => {
         renderMainStats();
@@ -5416,7 +5506,7 @@
         else renderIndexErrorState();
         revealPageContent();
         hidePageSkeleton();
-        showToast(noData ? "尚未生成本地数据, 请先运行 npx magpie-context sync" : "索引数据加载失败, 请点击刷新重试");
+        showToast(noData ? "本地索引尚未就绪，后台生成后会自动显示" : "索引数据加载失败, 请点击刷新重试");
       });
   }
 
