@@ -3970,7 +3970,8 @@ const CONTEXT_DETAIL_GITIGNORE_CONTENT =
 const CONTEXT_DATA_VERSION = 2;
 const DETAIL_MANIFEST_VERSION = 2;
 // 增量解析缓存版本: 解析逻辑有实质变化时 +1, 旧缓存自动失效并全量重算。
-const PARSE_CACHE_VERSION = 1;
+// v2: 工具结果按 callId 取最后一条、PTC 不再重复计 token、system 求和、skill 归类、取消等比校准。
+const PARSE_CACHE_VERSION = 2;
 const DETAIL_TMP_GRACE_MS = 60 * 1000;
 
 /**
